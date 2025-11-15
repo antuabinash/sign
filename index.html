@@ -1,0 +1,319 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Smart Gloves (Webcam) — Hand Gesture → Speech</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root{--bg:#0f1724;--card:#0b1220;--accent:#06b6d4;--muted:#9aa7b2;}
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;background:var(--bg);color:#e6eef3;display:flex;gap:18px;padding:18px;min-height:100vh;box-sizing:border-box;}
+    .left{width:640px;max-width:64vw;}
+    .right{flex:1;min-width:280px;}
+    .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(0,0,0,0.05));padding:12px;border-radius:12px;box-shadow:0 6px 30px rgba(2,6,23,0.6);}
+    #videoWrap{position:relative;border-radius:12px;overflow:hidden; background:#000;margin-bottom:12px;}
+    video{width:100%;height:auto;display:block;}
+    canvas{position:absolute;left:0;top:0;pointer-events:none;}
+    .controls{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
+    button{background:var(--accent);border:none;padding:8px 10px;border-radius:8px;color:#042;cursor:pointer;font-weight:700;}
+    .muted{color:var(--muted);font-size:13px;}
+    .result{padding:10px;border-radius:10px;background:rgba(255,255,255,0.03);margin-bottom:10px;}
+    .gesture-list{display:grid;grid-template-columns:1fr 1fr;gap:8px;}
+    label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px;}
+    input[type="text"]{width:100%;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.04);background:transparent;color:inherit;}
+    footer{font-size:12px;color:var(--muted);margin-top:12px;}
+    .status{font-size:14px;margin-bottom:6px;}
+    .badge{display:inline-block;padding:6px 8px;border-radius:999px;background:rgba(255,255,255,0.03);font-weight:700;}
+  </style>
+</head>
+<body>
+  <div class="left card">
+    <div id="videoWrap">
+      <video id="video" autoplay playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div class="controls">
+      <button id="flipBtn">Flip Camera</button>
+      <button id="speakToggle">Auto-Speak: ON</button>
+      <button id="manualSpeak">Speak Now</button>
+      <div style="flex:1"></div>
+      <div class="muted">Tip: Show clear static gesture in front of camera</div>
+    </div>
+
+    <div class="result">
+      <div class="status">Detected: <span id="detected">—</span></div>
+      <div class="status">Phrase: <span id="phrase">—</span></div>
+      <div class="status">Confidence: <span id="conf">—</span></div>
+    </div>
+
+    <div class="muted">Adjust phrase text below to customize what the system will speak for each gesture.</div>
+  </div>
+
+  <div class="right card">
+    <h3 style="margin-top:0">Gesture → Phrase Mapping</h3>
+    <div class="gesture-list">
+      <div>
+        <label>Open palm (all 5 fingers)</label>
+        <input id="map_open" type="text" value="Hello" />
+      </div>
+      <div>
+        <label>Fist (0 fingers)</label>
+        <input id="map_fist" type="text" value="Help" />
+      </div>
+      <div>
+        <label>Thumbs Up</label>
+        <input id="map_thumb" type="text" value="Yes" />
+      </div>
+      <div>
+        <label>Index Only</label>
+        <input id="map_index" type="text" value="Look" />
+      </div>
+      <div>
+        <label>Two Fingers (V sign)</label>
+        <input id="map_v" type="text" value="Thank you" />
+      </div>
+      <div>
+        <label>OK (thumb+index)</label>
+        <input id="map_ok" type="text" value="OK" />
+      </div>
+
+      <div>
+        <label>Pinch (thumb+index close)</label>
+        <input id="map_pinch" type="text" value="Small" />
+      </div>
+      <div>
+        <label>1–5 finger count (numbers)</label>
+        <input id="map_count" type="text" value="Number" />
+      </div>
+    </div>
+
+    <footer>
+      <div class="muted">Project: Smart Gloves (AI-only) — Hand gesture translator.<br>
+      Runs locally in browser. Disclaimer: Not a medical device.</div>
+    </footer>
+  </div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+<script>
+(async ()=>{
+
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('overlay');
+  const ctx = canvas.getContext('2d');
+
+  // UI elements
+  const flipBtn = document.getElementById('flipBtn');
+  const speakToggle = document.getElementById('speakToggle');
+  const manualSpeak = document.getElementById('manualSpeak');
+  const detectedEl = document.getElementById('detected');
+  const phraseEl = document.getElementById('phrase');
+  const confEl = document.getElementById('conf');
+
+  let autoSpeak = true;
+  let facingMode = 'user';
+  let cam;
+
+  // mapping inputs
+  const maps = {
+    open: document.getElementById('map_open'),
+    fist: document.getElementById('map_fist'),
+    thumb: document.getElementById('map_thumb'),
+    index: document.getElementById('map_index'),
+    v: document.getElementById('map_v'),
+    ok: document.getElementById('map_ok'),
+    pinch: document.getElementById('map_pinch'),
+    count: document.getElementById('map_count'),
+  };
+
+  speakToggle.addEventListener('click', ()=>{ autoSpeak = !autoSpeak; speakToggle.textContent = 'Auto-Speak: ' + (autoSpeak? 'ON' : 'OFF'); });
+  flipBtn.addEventListener('click', async ()=>{
+    facingMode = (facingMode === 'user') ? 'environment' : 'user';
+    await startCamera();
+  });
+
+  manualSpeak.addEventListener('click', ()=>{ if(currentPhrase) speak(currentPhrase); });
+
+  // speech
+  function speak(text){
+    if(!('speechSynthesis' in window)) return;
+    if(!text) return;
+    const u = new SpeechSynthesisUtterance(text);
+    // choose language if you want: u.lang = 'en-IN';
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+  }
+
+  // helper math
+  function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.sqrt(dx*dx+dy*dy); }
+
+  // finger indices in MediaPipe Hands
+  const TIP = {thumb:4, index:8, middle:12, ring:16, pinky:20};
+  const PIP = {thumb:3, index:6, middle:10, ring:14, pinky:18};
+  const MCP = {thumb:2, index:5, middle:9, ring:13, pinky:17};
+  const WRIST = 0;
+
+  // returns array of booleans whether each finger is up (thumb separately)
+  function fingersUp(landmarks, handedness){
+    // landmarks normalized coords (x,y,z)
+    // simple rule: for index,middle,ring,pinky -> tip.y < pip.y (smaller y = higher on camera)
+    const up = {thumb:false, index:false, middle:false, ring:false, pinky:false};
+    if(!landmarks) return up;
+    try{
+      up.index = landmarks[TIP.index].y < landmarks[PIP.index].y;
+      up.middle = landmarks[TIP.middle].y < landmarks[PIP.middle].y;
+      up.ring = landmarks[TIP.ring].y < landmarks[PIP.ring].y;
+      up.pinky = landmarks[TIP.pinky].y < landmarks[PIP.pinky].y;
+
+      // thumb logic: check relative x position depending on handedness and orientation.
+      // For 'Right' hand (as per MediaPipe handedness): thumb tip x < ip x when open (left side of image)
+      // We'll use a robust test: thumb extended if distance from thumb tip to index mcp is large
+      const thumbTip = landmarks[TIP.thumb];
+      const thumbIp = landmarks[PIP.thumb];
+      const indexMcp = landmarks[MCP.index];
+      // length from thumb tip to index mcp
+      const d = dist(thumbTip, indexMcp);
+      const palmWidth = dist(landmarks[MCP.index], landmarks[MCP.pinky]);
+      up.thumb = d > palmWidth * 0.5; // heuristic
+    }catch(e){
+      // fallback: all false
+    }
+    return up;
+  }
+
+  // simple gesture classifier (rule-based)
+  function classify(landmarks, handedness){
+    if(!landmarks) return {name:'No hand', phrase:'—', score:0};
+
+    const up = fingersUp(landmarks, handedness);
+    const fingerCount = [up.thumb, up.index, up.middle, up.ring, up.pinky].filter(Boolean).length;
+
+    // pinch / ok detection: thumb tip close to index tip
+    const dThumbIndex = dist(landmarks[TIP.thumb], landmarks[TIP.index]);
+    const dIndexMiddle = dist(landmarks[TIP.index], landmarks[TIP.middle]);
+    const palmWidth = dist(landmarks[MCP.index], landmarks[MCP.pinky]);
+
+    const isPinch = dThumbIndex < palmWidth * 0.25;
+    const isOK = (isPinch && Math.abs(dist(landmarks[TIP.thumb], landmarks[MCP.index]) - dist(landmarks[TIP.index], landmarks[MCP.index])) < palmWidth*0.12);
+
+    // thumbs-up: thumb extended and other fingers closed, and thumb tip above wrist (y smaller) or to side
+    const thumbUp = up.thumb && !up.index && !up.middle && !up.ring && !up.pinky;
+
+    // fist
+    const isFist = fingerCount === 0 || (fingerCount <= 1 && !up.thumb);
+
+    // open palm
+    const isOpen = fingerCount === 5;
+
+    // V sign (index + middle)
+    const isV = up.index && up.middle && !up.ring && !up.pinky;
+
+    // index only
+    const isIndexOnly = up.index && !up.middle && !up.ring && !up.pinky && !up.thumb;
+
+    // some confidence heuristics
+    let name='Unknown', phrase='Unknown', score=0.4;
+    if(isOpen){ name='Open palm'; phrase=maps.open.value; score=0.95; }
+    else if(isFist){ name='Fist'; phrase=maps.fist.value; score=0.9; }
+    else if(thumbUp){ name='Thumbs Up'; phrase=maps.thumb.value; score=0.9; }
+    else if(isV){ name='V sign'; phrase=maps.v.value; score=0.85; }
+    else if(isOK){ name='OK sign'; phrase=maps.ok.value; score=0.88; }
+    else if(isPinch){ name='Pinch'; phrase=maps.pinch.value; score=0.8; }
+    else if(isIndexOnly){ name='Index only'; phrase=maps.index.value; score=0.8; }
+    else if(fingerCount >=1 && fingerCount <=5){ name=`Count ${fingerCount}`; phrase=(maps.count.value==='Number'? String(fingerCount) : maps.count.value + ' ' + String(fingerCount)); score=0.75; }
+    else { name='Unknown'; phrase='—'; score=0.35; }
+
+    return {name, phrase, score};
+  }
+
+  // MediaPipe Hands setup
+  const hands = new Hands({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+  });
+
+  hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.6
+  });
+
+  let currentPhrase = '';
+  let lastSpoken = 0;
+  let lastGesture = '';
+
+  hands.onResults((results) => {
+    // set canvas size to video size
+    if(video.videoWidth && video.videoHeight){
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    if(results.multiHandLandmarks && results.multiHandLandmarks.length > 0){
+      const lm = results.multiHandLandmarks[0];
+      const handedness = results.multiHandedness && results.multiHandedness[0] ? results.multiHandedness[0].label : 'Right';
+
+      // draw landmarks
+      drawConnectors(ctx, lm, HAND_CONNECTIONS, {color:'#00e6e6', lineWidth:2});
+      drawLandmarks(ctx, lm, {color:'#00e6e6', lineWidth:1});
+
+      const g = classify(lm, handedness);
+      detectedEl.textContent = g.name;
+      phraseEl.textContent = g.phrase;
+      confEl.textContent = Math.round(g.score*100) + '%';
+      currentPhrase = g.phrase;
+
+      // auto speak with small debounce
+      const now = Date.now();
+      if(autoSpeak && g.score > 0.6){
+        // speak if gesture changed or 2.5s passed since last speaking same phrase
+        if(g.name !== lastGesture || (now - lastSpoken) > 2500){
+          speak(g.phrase);
+          lastSpoken = now;
+          lastGesture = g.name;
+        }
+      }
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,0.02)';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      detectedEl.textContent = 'No hand';
+      phraseEl.textContent = '—';
+      confEl.textContent = '—';
+      currentPhrase = '';
+    }
+  });
+
+  // start camera
+  async function startCamera(){
+    if(cam){
+      cam.stop();
+      cam = null;
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {width: 640, height: 480, facingMode}
+    });
+    video.srcObject = stream;
+    await video.play();
+    // use camera utils to feed frames to mediapipe
+    cam = new Camera(video, {
+      onFrame: async () => { await hands.send({image: video}); },
+      width: 640,
+      height: 480
+    });
+    cam.start();
+  }
+
+  // start initially
+  await startCamera();
+
+  // expose for debug
+  window._hands = hands;
+  window._cam = cam;
+
+})();
+</script>
+</body>
+</html>
